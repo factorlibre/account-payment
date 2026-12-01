@@ -10,3 +10,6 @@
   * Luis M. Ontalba
   * Ernesto Tejeda
   * João Marques
+* `FactorLibre <https://factorlibre.com>`_:
+
+  * Iván Bósquez

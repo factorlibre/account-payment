@@ -278,3 +278,151 @@ class TestPaymentReturn(TransactionCase):
             }
         )
         self.assertEqual(self.payment_return.total_amount, 510.5)
+
+    def _create_paid_invoice(self, partner, amount):
+        invoice = self.env["account.move"].create(
+            {
+                "move_type": "out_invoice",
+                "journal_id": self.journal.id,
+                "company_id": self.env.user.company_id.id,
+                "currency_id": self.env.user.company_id.currency_id.id,
+                "partner_id": partner.id,
+                "invoice_line_ids": [
+                    (
+                        0,
+                        0,
+                        {
+                            "account_id": self.account_income.id,
+                            "name": "Test line",
+                            "price_unit": amount,
+                            "quantity": 1,
+                            "tax_ids": False,
+                        },
+                    )
+                ],
+            }
+        )
+        invoice.action_post()
+        payment = (
+            Form(
+                self.payment_register_model.with_context(
+                    active_model="account.move", active_ids=invoice.ids
+                )
+            )
+            .save()
+            ._create_payments()
+        )
+        payment_line = payment.move_id.line_ids.filtered(
+            lambda x: x.account_id.account_type == "asset_receivable"
+        )
+        return invoice, payment_line
+
+    def _create_return(self, lines):
+        return self.env["payment.return"].create(
+            {
+                "journal_id": self.bank_journal.id,
+                "line_ids": [
+                    (
+                        0,
+                        0,
+                        {
+                            "partner_id": partner.id,
+                            "move_line_ids": [(6, 0, payment_line.ids)],
+                            "amount": payment_line.credit,
+                        },
+                    )
+                    for partner, payment_line in lines
+                ],
+            }
+        )
+
+    def _get_counterpart_lines(self, payment_return):
+        account = (
+            payment_return.payment_method_line_id.payment_account_id
+            or payment_return.company_id.account_journal_payment_debit_account_id
+        )
+        return payment_return.move_id.line_ids.filtered(
+            lambda x: x.credit > 0 and x.account_id == account
+        )
+
+    def test01_return_single_partner_counterpart_has_partner(self):
+        self.payment_return.line_ids[0].expense_amount = 0.0
+        self.payment_return.action_confirm()
+        counterpart = self._get_counterpart_lines(self.payment_return)
+        self.assertEqual(len(counterpart), 1)
+        self.assertEqual(counterpart.partner_id, self.partner)
+        self.assertEqual(counterpart.credit, 500.0)
+
+    def test02_return_five_invoices_one_counterpart_per_line(self):
+        partner_a = self.env["res.partner"].create({"name": "Partner A"})
+        partner_b = self.env["res.partner"].create({"name": "Partner B"})
+        partner_c = self.env["res.partner"].create({"name": "Partner C"})
+        partner_d = self.env["res.partner"].create({"name": "Partner D"})
+        lines = []
+        for partner, amount in (
+            (partner_a, 100.0),
+            (partner_a, 50.0),
+            (partner_b, 50.0),
+            (partner_c, 70.0),
+            (partner_d, 30.0),
+        ):
+            lines.append((partner, self._create_paid_invoice(partner, amount)[1]))
+        payment_return = self._create_return(lines)
+        self.assertEqual(payment_return.total_amount, 300.0)
+        payment_return.action_confirm()
+        counterpart = self._get_counterpart_lines(payment_return).sorted("id")
+        self.assertEqual(len(counterpart), 5)
+        self.assertEqual(
+            [(line.partner_id, line.credit) for line in counterpart],
+            [
+                (partner_a, 100.0),
+                (partner_a, 50.0),
+                (partner_b, 50.0),
+                (partner_c, 70.0),
+                (partner_d, 30.0),
+            ],
+        )
+        self.assertEqual(sum(counterpart.mapped("credit")), 300.0)
+
+    def test03_return_line_without_partner_keeps_unassigned_counterpart(self):
+        partner_a = self.env["res.partner"].create({"name": "Partner A"})
+        payment_line_a = self._create_paid_invoice(partner_a, 80.0)[1]
+        payment_line_b = self._create_paid_invoice(self.partner, 40.0)[1]
+        payment_return = self._create_return(
+            [(partner_a, payment_line_a), (self.env["res.partner"], payment_line_b)]
+        )
+        self.assertFalse(payment_return.line_ids[1].partner_id)
+        payment_return.action_confirm()
+        counterpart = self._get_counterpart_lines(payment_return)
+        self.assertEqual(len(counterpart), 2)
+        self.assertEqual(
+            {line.partner_id.id: line.credit for line in counterpart},
+            {partner_a.id: 80.0, False: 40.0},
+        )
+
+    def test04_return_with_expenses_counterpart_uses_customer_partner(self):
+        line = self.payment_return.line_ids[0]
+        line.write(
+            {"expense_amount": 10.0, "expense_partner_id": self.partner_expense.id}
+        )
+        self.payment_return.action_confirm()
+        counterpart = self._get_counterpart_lines(self.payment_return)
+        self.assertEqual(len(counterpart), 1)
+        self.assertEqual(counterpart.partner_id, self.partner)
+        self.assertEqual(counterpart.credit, 500.0)
+
+    def test05_cancel_return_with_split_counterpart(self):
+        partner_a = self.env["res.partner"].create({"name": "Partner A"})
+        partner_b = self.env["res.partner"].create({"name": "Partner B"})
+        invoice_a, payment_line_a = self._create_paid_invoice(partner_a, 60.0)
+        invoice_b, payment_line_b = self._create_paid_invoice(partner_b, 90.0)
+        payment_return = self._create_return(
+            [(partner_a, payment_line_a), (partner_b, payment_line_b)]
+        )
+        payment_return.action_confirm()
+        self.assertEqual(invoice_a.payment_state, "not_paid")
+        self.assertEqual(invoice_b.payment_state, "not_paid")
+        payment_return.action_cancel()
+        self.assertEqual(payment_return.state, "cancelled")
+        self.assertEqual(invoice_a.payment_state, "paid")
+        self.assertEqual(invoice_b.payment_state, "paid")

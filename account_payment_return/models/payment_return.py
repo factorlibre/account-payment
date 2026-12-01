@@ -168,6 +168,16 @@ class PaymentReturn(models.Model):
             "journal_id": move.journal_id.id,
         }
 
+    def _prepare_counterpart_move_lines(self, move, counterpart_amounts):
+        self.ensure_one()
+        vals_list = []
+        for partner, amount in counterpart_amounts:
+            vals = self._prepare_move_line(move, amount)
+            if partner:
+                vals["partner_id"] = partner.id
+            vals_list.append(vals)
+        return vals_list
+
     def action_confirm(self):
         self.ensure_one()
         # Check for incomplete lines
@@ -178,7 +188,7 @@ class PaymentReturn(models.Model):
         invoices = self.env["account.move"]
         AccountMoveLine = self.env["account.move.line"]
         move = self.env["account.move"].create(self._prepare_return_move_vals())
-        total_amount = 0.0
+        counterpart_amounts = []
         all_move_lines = self.env["account.move.line"]
         to_reconcile_aml_list = []
         for return_line in self.line_ids:
@@ -186,7 +196,7 @@ class PaymentReturn(models.Model):
             return_aml = AccountMoveLine.with_context(check_move_validity=False).create(
                 return_aml_vals
             )
-            total_amount += return_aml.debit
+            counterpart_amounts.append((return_line.partner_id, return_aml.debit))
             for payment_aml in return_line.move_line_ids:
                 # payment_aml: credit on customer account (from payment move)
                 # invoice_amls: debit on customer account (from invoice move)
@@ -208,8 +218,10 @@ class PaymentReturn(models.Model):
                 )
             extra_lines_vals = return_line._prepare_extra_move_lines(move)
             AccountMoveLine.create(extra_lines_vals)
-        move_line_vals = self._prepare_move_line(move, total_amount)
-        # credit_move_line: credit on transfer or bank account
+        move_line_vals = self._prepare_counterpart_move_lines(
+            move, counterpart_amounts or [(self.env["res.partner"], 0.0)]
+        )
+        # credit_move_lines: credit on transfer or bank account, one per return line
         AccountMoveLine.create(move_line_vals)
         move._post(soft=False)
         for to_reconcile_aml_dic in to_reconcile_aml_list:
